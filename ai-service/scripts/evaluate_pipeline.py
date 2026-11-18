@@ -27,14 +27,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--judge-model",
         help="Override the configured Ollama or Gemini judge model.",
     )
+    parser.add_argument("--checklist", required=True, type=Path, help='Required checklist JSON with an "ideas" array of id/description objects.')
+    parser.add_argument("--minicheck-output", type=Path, help="Optional separate MiniCheck JSON output file.")
     return parser.parse_args(argv)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    from llm.evaluator import create_evaluation_judge, evaluate_pipeline_output
+    from llm.evaluator import PipelineEvaluator
 
     payload = json.loads(args.input.expanduser().read_text(encoding="utf-8"))
-    return evaluate_pipeline_output(payload, judge=create_evaluation_judge(model=args.judge_model))
+    return PipelineEvaluator(
+        judge_model=args.judge_model, checklist=args.checklist,
+        minicheck_output_path=args.minicheck_output,
+    ).evaluate(payload)
 
 
 def main(argv: list[str] | None = None) -> int:
