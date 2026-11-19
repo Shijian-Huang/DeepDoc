@@ -33,7 +33,7 @@ from llm.summarizer import (
 from parser.document_parser import SUPPORTED_EXTENSIONS as SUPPORTED_DOC_EXTENSIONS
 from parser.pdf_parser import parse_pdf_pages
 from parser.reference_extractor import extract_references
-from pipeline import run_pipeline
+from pipeline import AnalysisFailed, run_pipeline
 from services.arxiv_service import (
     ArxivServiceError,
     arxiv_id_from_pdf_url,
@@ -177,6 +177,11 @@ async def cancel_analysis_request(request_id: str):
     return {"request_id": request_id, "cancelled": True, "status": "cancelling"}
 
 
+# A provider failure and unusable model output are both upstream failures (502); a paper
+# with no verifiable facts cannot be analyzed as submitted (422).
+ANALYSIS_FAILURE_STATUS = {"provider_error": 502, "invalid_json": 502, "no_verified_facts": 422}
+
+
 def analyze_document_file(
     file_path: str | Path,
     filename: str,
@@ -201,6 +206,8 @@ def analyze_document_file(
             result["llm_model"] = selected_model
     except AnalysisCancelled:
         raise
+    except AnalysisFailed as error:
+        raise HTTPException(status_code=ANALYSIS_FAILURE_STATUS.get(error.kind, 409), detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except RuntimeError as error:

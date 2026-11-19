@@ -7,6 +7,15 @@ from parser.document_parser import extract_document_title, parse_document_pages
 from parser.reference_extractor import extract_references_with_diagnostics
 from utils.section_extractor import build_summary_input_from_pages
 
+
+class AnalysisFailed(RuntimeError):
+    """The summary stage failed; kind is provider_error, invalid_json, no_verified_facts or analysis_error."""
+
+    def __init__(self, message: str, kind: str = "analysis_error"):
+        super().__init__(message)
+        self.kind = kind
+
+
 def run_pipeline(file_path: str, summary_mode: str = "standard"):
     # Track every LLM call in the run, including the reference-extraction fallback.
     with track_llm_usage() as llm_calls:
@@ -88,7 +97,7 @@ def _run_pipeline(file_path: str, summary_mode: str):
     )
     diagnostics["stage_seconds"]["summary"] = round(time.perf_counter() - summary_started, 4)
     if final_summary.get("error"):
-        raise RuntimeError(str(final_summary["error"]))
+        raise AnalysisFailed(str(final_summary["error"]), final_summary.get("error_kind") or "analysis_error")
     final_summary.setdefault("title", paper_title)
     _locate_citation_pages(final_summary.get("citations"), pages)
     references_started = time.perf_counter()
