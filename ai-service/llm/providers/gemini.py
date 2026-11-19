@@ -11,7 +11,12 @@ class GeminiProvider:
         self.client = (
             genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(timeout=timeout_ms),
+                http_options=types.HttpOptions(
+                    timeout=timeout_ms,
+                    # The SDK only retries when retry_options is set: 408/429/5xx, timeouts
+                    # and connection errors, with exponential backoff and jitter.
+                    retry_options=types.HttpRetryOptions(attempts=3),
+                ),
             )
             if api_key
             else None
