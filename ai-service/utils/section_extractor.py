@@ -195,6 +195,7 @@ def split_pages_into_sections(pages: list[dict]) -> dict[str, dict]:
             stripped = line.strip()
             if INLINE_REFERENCE_START_RE.match(stripped):
                 flush_current()
+                current_lines = []
                 reached_references = True
                 break
 
