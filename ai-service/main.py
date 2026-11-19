@@ -21,6 +21,7 @@ from llm.summarizer import (
     AnalysisCancellationToken,
     active_llm_model,
     active_llm_provider,
+    check_analysis_cancelled,
     generate_video_script,
     is_llm_connected,
     is_llm_configured,
@@ -207,6 +208,10 @@ def analyze_document_file(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"Analysis failed: {error}") from error
+
+    # A Gemini call cannot be interrupted, so a cancel during the last LLM call is only
+    # seen here; don't return or save an analysis the user has already cancelled.
+    check_analysis_cancelled()
 
     generated_at = datetime.now(timezone.utc)
     result["submitted_at"] = submitted_at.isoformat()
