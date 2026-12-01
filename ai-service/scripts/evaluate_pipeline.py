@@ -25,7 +25,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", required=True, type=Path, help="Output evaluation JSON file.")
     parser.add_argument(
         "--judge-model",
-        help="Override the configured Ollama or Gemini judge model.",
+        help="Override the Ollama judge model (default: gpt-oss:20b).",
     )
     parser.add_argument("--checklist", required=True, type=Path, help='Required checklist JSON with an "ideas" array of id/description objects.')
     parser.add_argument("--minicheck-output", type=Path, help="Optional separate MiniCheck JSON output file.")

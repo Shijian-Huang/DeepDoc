@@ -63,7 +63,7 @@ class PipelineEvaluatorTests(unittest.TestCase):
         self.payload = {'document_summary': {
             'key_ideas': ['Idea A.'], 'contributions': [],
             'evidence': [{'claim': 'Evidence only.'}], 'summary': 'Idea B.'},
-            'evidence_sources': [{'excerpt': 'Idea A. Idea B. Idea C.'}]}
+            'evidence_sources': [{'source_id': 's1', 'excerpt': 'Idea A. Idea B. Idea C.'}]}
         self.checker = Mock()
         self.checker.check.side_effect = lambda text, packet: {
             'supported_sentences': int(bool(text)), 'unsupported_sentences': int(text == 'Evidence only.'),
@@ -71,7 +71,11 @@ class PipelineEvaluatorTests(unittest.TestCase):
         }
         self.judge = Mock()
         self.judge.model = "qwen3:8b"
-        self.judge.request_json.return_value = {'items': [
+        self.excerpt_items = [
+            {'description': idea, 'covered': index < 2, 'reason': 'Matched' if index < 2 else 'Absent',
+             'source_ids': ['s1']} for index, idea in enumerate(['A', 'B', 'C'])
+        ]
+        self.judge.request_json.return_value = {'excerpt_items': self.excerpt_items, 'items': [
             {'idea_index': 0, 'covered': True, 'reason': 'Idea A.'},
             {'idea_index': 1, 'covered': True, 'reason': 'Idea B.'},
             {'idea_index': 2, 'covered': False, 'reason': 'Absent'},
@@ -90,10 +94,10 @@ class PipelineEvaluatorTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), result['minicheck'])
         self.assertEqual(result['evaluated_by'], 'qwen3:8b')
         self.assertEqual(result['completeness']['score'], 2 / 3)
-        self.assertEqual(result['completeness']['missing_idea'], [{'id': 'k3', 'description': 'C'}])
+        self.assertEqual(result['completeness']['missing_idea'], [{'id': 'k3', 'description': 'C', 'reason': 'Absent'}])
         self.assertEqual(result['minicheck']['fields']['evidence']['faithfulness'], .5)
         self.assertIsNone(result['minicheck']['fields']['contributions']['faithfulness'])
-        self.assertAlmostEqual(result['minicheck']['average_score'], 2.5 / 3)
+        self.assertAlmostEqual(result['minicheck']['average_score'], 3 / 4)
         prompt = self.judge.request_json.call_args.args[0]
         candidate = json.loads(prompt[prompt.index('{"checklist":'):])['candidate']
         self.assertEqual(set(candidate), {'summary', 'key_ideas', 'contributions'})
@@ -103,7 +107,7 @@ class PipelineEvaluatorTests(unittest.TestCase):
         fallback = Mock()
         fallback.model = "gemini-3.5-flash-lite"
         fallback.request_json.return_value = self.judge.request_json.return_value
-        self.judge.request_json.return_value = {'items': []}
+        self.judge.request_json.return_value = {'excerpt_items': self.excerpt_items, 'items': []}
         result = self.evaluator(fallback_judge=fallback).evaluate(self.payload)
         self.assertEqual(result['completeness']['covered'], 2)
         self.assertEqual(result['evaluated_by'], 'gemini-3.5-flash-lite')
@@ -140,7 +144,7 @@ class PipelineEvaluatorTests(unittest.TestCase):
     def test_structured_checklist_file_preserves_metadata_and_ids(self):
         path = Path(__file__).parent / 'data/checklists/acl-2020.acl-main.642.json'
         checklist = json.loads(path.read_text())
-        self.judge.request_json.return_value = {'items': [
+        self.judge.request_json.return_value = {'excerpt_items': self.excerpt_items, 'items': [
             {'idea_index': index, 'covered': index != 0, 'reason': 'Assessment'}
             for index in reversed(range(len(checklist['ideas'])))
         ]}
@@ -149,7 +153,7 @@ class PipelineEvaluatorTests(unittest.TestCase):
         ).evaluate(self.payload)['completeness']
         self.assertEqual(result['expected'], 13)
         self.assertEqual(result['score'], 12 / 13)
-        self.assertEqual(result['missing_idea'], [{'id': 'k1', 'description': checklist['ideas'][0]['description']}])
+        self.assertEqual(result['missing_idea'], [{'id': 'k1', 'description': checklist['ideas'][0]['description'], 'reason': 'Assessment'}])
         self.assertEqual(result['checklist'], checklist)
         self.assertEqual(result['items'][0]['idea_id'], 'k1')
         prompt = self.judge.request_json.call_args.args[0]
@@ -166,3 +170,83 @@ class PipelineEvaluatorTests(unittest.TestCase):
                                      checklist={'ideas': ideas}).evaluate(self.payload)
         self.checker.check.assert_not_called()
         self.judge.request_json.assert_not_called()
+
+    def test_separate_checklist_and_excerpt_denominators(self):
+        checklist = {'ideas': [{'id': f'k{i}', 'description': f'Idea {i}'} for i in range(5)]}
+        self.judge.request_json.return_value['items'] = [
+            {'idea_index': i, 'covered': i < 2, 'reason': 'Matched' if i < 2 else 'Missing details'}
+            for i in range(5)
+        ]
+        result = self.evaluator_class(judge=self.judge, fact_checker=self.checker,
+                                     checklist=checklist).evaluate(self.payload)
+        self.assertEqual(result['completeness']['score'], .4)
+        self.assertEqual(result['completeness']['expected'], 5)
+        self.assertEqual(result['completeness_excerpt']['score'], 2 / 3)
+        self.assertEqual(result['completeness_excerpt']['expected'], 3)
+        self.assertEqual(result['completeness']['missing_idea'][0]['reason'], 'Missing details')
+        self.assertEqual(result['completeness_excerpt']['missing_idea'][0]['reason'], 'Absent')
+
+    def test_empty_sentences_and_excerpt_inventory_have_null_scores(self):
+        self.checker.check.side_effect = lambda *args: {
+            'supported_sentences': 0, 'unsupported_sentences': 0}
+        self.judge.request_json.return_value['excerpt_items'] = []
+        result = self.evaluator().evaluate(self.payload)
+        self.assertIsNone(result['minicheck']['average_score'])
+        self.assertIsNone(result['completeness_excerpt']['score'])
+        self.assertEqual(result['completeness_excerpt']['expected'], 0)
+
+    def test_unknown_excerpt_source_triggers_fallback(self):
+        fallback = Mock(model='fallback:1')
+        fallback.request_json.return_value = copy.deepcopy(self.judge.request_json.return_value)
+        self.judge.request_json.return_value['excerpt_items'][0]['source_ids'] = ['unknown']
+        result = self.evaluator(fallback_judge=fallback).evaluate(self.payload)
+        self.assertEqual(result['evaluated_by'], 'fallback:1')
+        fallback.request_json.assert_called_once()
+
+    def test_default_uses_gpt_oss_and_reports_actual_model(self):
+        from unittest.mock import patch
+        local = Mock(model='gpt-oss:20b')
+        local.request_json.return_value = self.judge.request_json.return_value
+        with patch('llm.evaluator.OllamaJudge', return_value=local) as factory:
+            evaluator = self.evaluator_class(
+                checklist={'ideas': [{'id': 'k1', 'description': 'A'},
+                                     {'id': 'k2', 'description': 'B'},
+                                     {'id': 'k3', 'description': 'C'}]}, fact_checker=self.checker)
+            result = evaluator.evaluate(self.payload)
+        factory.assert_called_once_with(model='gpt-oss:20b')
+        self.assertEqual(result['evaluated_by'], 'gpt-oss:20b')
+
+    def test_local_failure_does_not_silently_use_gemini(self):
+        from unittest.mock import patch
+        self.judge.request_json.side_effect = RuntimeError('Local unavailable')
+        with patch('llm.evaluator.GeminiJudge') as gemini:
+            with self.assertRaisesRegex(EvaluationError, 'automatic Gemini fallback is disabled'):
+                self.evaluator().evaluate(self.payload)
+        gemini.assert_not_called()
+
+    def test_general_idea_coverage_instructions_apply_to_both_references(self):
+        self.evaluator().evaluate(self.payload)
+        prompt = self.judge.request_json.call_args.args[0]
+        self.assertIn('BOTH checklist items and excerpt items', prompt)
+        self.assertIn('central concept is present', prompt)
+        self.assertIn('VQA-v2 and VQA-CP-v2', prompt)
+        self.assertIn('never solely because supporting specifics are missing', prompt)
+
+    def test_incomplete_checklist_response_fails_without_retry(self):
+        complete = self.judge.request_json.return_value
+        self.judge.request_json.side_effect = [
+            {'items': complete['items'][:1], 'excerpt_items': self.excerpt_items}, complete]
+        with self.assertRaisesRegex(EvaluationError, 'expected 3 items, received 1'):
+            self.evaluator().evaluate(self.payload)
+        self.judge.request_json.assert_called_once()
+        self.assertEqual(self.checker.check.call_count, 4)
+        schema = self.judge.request_json.call_args.args[1]
+        self.assertEqual(schema['properties']['items']['minItems'], 3)
+        self.assertEqual(schema['properties']['items']['maxItems'], 3)
+        self.assertEqual(schema['properties']['items']['items']['properties']['idea_index']['maximum'], 2)
+
+    def test_incomplete_response_reports_counts(self):
+        self.judge.request_json.return_value = {'items': [], 'excerpt_items': self.excerpt_items}
+        with self.assertRaisesRegex(EvaluationError, 'expected 3 items, received 0'):
+            self.evaluator().evaluate(self.payload)
+        self.judge.request_json.assert_called_once()
