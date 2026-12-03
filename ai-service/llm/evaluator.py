@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -262,6 +264,63 @@ class GeminiJudge:
             return json.loads(_extract_json(raw_text))
         except (json.JSONDecodeError, TypeError) as error:
             raise EvaluationError("Gemini judge did not return valid JSON.") from error
+
+
+class DeepSeekJudge:
+    """DeepSeek Chat Completions judge with JSON output and local validation."""
+
+    def __init__(self, model: str | None = None, *, api_key: str | None = None,
+                 base_url: str | None = None) -> None:
+        self.model = model or os.getenv("DEEPSEEK_JUDGE_MODEL") or "deepseek-v4-pro"
+        self._api_key = api_key if api_key is not None else os.getenv("DEEPSEEK_API_KEY")
+        self._base_url = (base_url or os.getenv("DEEPSEEK_BASE_URL")
+                          or "https://api.deepseek.com").rstrip("/")
+
+    def request_json(self, prompt: str, schema: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not self._api_key:
+            raise EvaluationError("DEEPSEEK_API_KEY is not configured for the evaluation judge.")
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": "Return only a JSON object conforming to this "
+                 "JSON schema: " + json.dumps(schema)},
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": {"type": "json_object"},
+            "max_tokens": int(os.getenv("DEEPSEEK_JUDGE_MAX_TOKENS", "16384")),
+            "temperature": JUDGE_TEMPERATURE,
+            "stream": False,
+        }
+        request = urllib.request.Request(
+            self._base_url + "/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Authorization": "Bearer " + self._api_key,
+                     "Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            choice = payload["choices"][0]
+            if choice.get("finish_reason") != "stop":
+                raise EvaluationError(
+                    f"DeepSeek judge did not complete its answer (finish_reason={choice.get('finish_reason')})."
+                )
+            content = choice["message"].get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise EvaluationError("DeepSeek judge returned an empty answer.")
+            result = json.loads(_extract_json(content))
+            if not isinstance(result, Mapping):
+                raise EvaluationError("DeepSeek judge must return a JSON object.")
+            return result
+        except urllib.error.HTTPError as error:
+            raise EvaluationError(f"DeepSeek judge returned HTTP {error.code}.") from error
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            raise EvaluationError(f"DeepSeek judge request failed: {error}") from error
+
+    def evaluate(self, summary: str, evidence_packet: EvidencePacket) -> Mapping[str, Any]:
+        return _normalize_judgment(self.request_json(
+            build_evaluation_prompt(summary, evidence_packet), JUDGE_RESPONSE_SCHEMA,
+        ))
 
 
 class OllamaJudge(GeminiJudge):
@@ -949,7 +1008,7 @@ class PipelineEvaluator:
     A required, externally supplied checklist is JSON shaped as
     {"ideas": [{"id": "k1", "description": "distinct idea", ...}, ...]}.
     Empty fields have null faithfulness; overall faithfulness pools sentence counts.
-    Defaults to Ollama gpt-oss:20b; fallback is used only when explicitly supplied.
+    Defaults to DeepSeek deepseek-v4-pro; fallback is used only when explicitly supplied.
     Judges can be injected through their request_json(prompt, schema) interface.
     """
 
@@ -961,7 +1020,7 @@ class PipelineEvaluator:
         judge_model: str | None = None,
     ) -> None:
         self._judge = judge
-        self._judge_model = judge_model or "gpt-oss:20b"
+        self._judge_model = judge_model or os.getenv("DEEPSEEK_JUDGE_MODEL") or "deepseek-v4-pro"
         self._evaluated_by: str | None = None
         self._fallback = fallback_judge
         self._fact_checker = fact_checker if fact_checker is not None else MiniCheckFactChecker()
@@ -971,14 +1030,14 @@ class PipelineEvaluator:
     def _request(self, prompt: str, schema: Mapping[str, Any], validate: Callable) -> Any:
         try:
             if self._judge is None:
-                self._judge = OllamaJudge(model=self._judge_model)
+                self._judge = DeepSeekJudge(model=self._judge_model)
             result = validate(self._judge.request_json(prompt, schema))
             self._evaluated_by = self._model_identifier(self._judge)
             return result
         except Exception as local_error:
             if self._fallback is None:
                 raise EvaluationError(
-                    f"Ollama pipeline judge failed (model={self._judge_model}); "
+                    f"DeepSeek pipeline judge failed (model={self._judge_model}); "
                     f"automatic Gemini fallback is disabled: {local_error}"
                 ) from local_error
             try:

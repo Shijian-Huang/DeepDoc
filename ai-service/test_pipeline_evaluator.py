@@ -203,18 +203,18 @@ class PipelineEvaluatorTests(unittest.TestCase):
         self.assertEqual(result['evaluated_by'], 'fallback:1')
         fallback.request_json.assert_called_once()
 
-    def test_default_uses_gpt_oss_and_reports_actual_model(self):
+    def test_default_uses_deepseek_and_reports_actual_model(self):
         from unittest.mock import patch
-        local = Mock(model='gpt-oss:20b')
+        local = Mock(model='deepseek-v4-pro')
         local.request_json.return_value = self.judge.request_json.return_value
-        with patch('llm.evaluator.OllamaJudge', return_value=local) as factory:
+        with patch('llm.evaluator.DeepSeekJudge', return_value=local) as factory:
             evaluator = self.evaluator_class(
                 checklist={'ideas': [{'id': 'k1', 'description': 'A'},
                                      {'id': 'k2', 'description': 'B'},
                                      {'id': 'k3', 'description': 'C'}]}, fact_checker=self.checker)
             result = evaluator.evaluate(self.payload)
-        factory.assert_called_once_with(model='gpt-oss:20b')
-        self.assertEqual(result['evaluated_by'], 'gpt-oss:20b')
+        factory.assert_called_once_with(model='deepseek-v4-pro')
+        self.assertEqual(result['evaluated_by'], 'deepseek-v4-pro')
 
     def test_local_failure_does_not_silently_use_gemini(self):
         from unittest.mock import patch
@@ -250,3 +250,45 @@ class PipelineEvaluatorTests(unittest.TestCase):
         with self.assertRaisesRegex(EvaluationError, 'expected 3 items, received 0'):
             self.evaluator().evaluate(self.payload)
         self.judge.request_json.assert_called_once()
+
+
+class DeepSeekJudgeTests(unittest.TestCase):
+    def test_request_uses_deepseek_json_mode_and_schema(self):
+        from llm.evaluator import DeepSeekJudge
+        from unittest.mock import patch, MagicMock
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            'choices': [{'finish_reason': 'stop', 'message': {'content': '{"items": []}'}}]
+        }).encode()
+        with patch('llm.evaluator.urllib.request.urlopen', return_value=response) as send:
+            result = DeepSeekJudge(api_key='test-key').request_json('Assess', {'type': 'object'})
+        self.assertEqual(result, {'items': []})
+        request = send.call_args.args[0]
+        body = json.loads(request.data)
+        self.assertEqual(request.full_url, 'https://api.deepseek.com/chat/completions')
+        self.assertEqual(body['model'], 'deepseek-v4-pro')
+        self.assertEqual(body['response_format'], {'type': 'json_object'})
+        self.assertIn('"type": "object"', body['messages'][0]['content'])
+        send.assert_called_once()
+
+    def test_missing_key_fails_before_request(self):
+        from llm.evaluator import DeepSeekJudge
+        from unittest.mock import patch
+        with patch('llm.evaluator.urllib.request.urlopen') as send:
+            with self.assertRaisesRegex(EvaluationError, 'DEEPSEEK_API_KEY'):
+                DeepSeekJudge(api_key='').request_json('Assess', {})
+        send.assert_not_called()
+
+    def test_truncated_and_invalid_responses_fail_without_retry(self):
+        from llm.evaluator import DeepSeekJudge
+        from unittest.mock import patch, MagicMock
+        for reason, content in [('length', '{}'), ('stop', ''), ('stop', 'invalid'), ('stop', '[]')]:
+            with self.subTest(reason=reason, content=content):
+                response = MagicMock()
+                response.__enter__.return_value.read.return_value = json.dumps({
+                    'choices': [{'finish_reason': reason, 'message': {'content': content}}]
+                }).encode()
+                with patch('llm.evaluator.urllib.request.urlopen', return_value=response) as send:
+                    with self.assertRaises(EvaluationError):
+                        DeepSeekJudge(api_key='test-key').request_json('Assess', {})
+                send.assert_called_once()
