@@ -150,6 +150,15 @@ class LlmProviderTests(unittest.TestCase):
         provider.generate_text("prompt", "gemini-test")
         self.assertEqual(take_last_usage(), {"prompt_tokens": 900, "output_tokens": 250, "thinking_tokens": 40})
 
+    def test_gemini_client_retries_transient_failures(self):
+        from llm.providers.gemini import GeminiProvider
+
+        with patch("llm.providers.gemini.genai.Client") as client_class:
+            GeminiProvider("test-key")
+        http_options = client_class.call_args.kwargs["http_options"]
+        self.assertEqual(http_options.timeout, 30000)
+        self.assertEqual(http_options.retry_options.attempts, 3)
+
     def test_fact_verification_rejects_unknown_sources_and_changed_numbers(self):
         sources = [{
             "source_id": "results_p4_01",
