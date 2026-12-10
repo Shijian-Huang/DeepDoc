@@ -9,9 +9,14 @@ def parse_document_pages(path: str) -> list[dict]:
     ext = Path(path).suffix.lower()
 
     if ext == ".pdf":
+        import fitz
         from parser.pdf_parser import parse_pdf_pages
 
-        return parse_pdf_pages(path)
+        try:
+            return parse_pdf_pages(path)
+        except fitz.FileDataError as error:
+            # PyMuPDF's message includes the server-side upload path, so don't pass it on.
+            raise ValueError("The file is not a readable PDF.") from error
 
     if ext in {".md", ".markdown"}:
         text = Path(path).read_text(encoding="utf-8")

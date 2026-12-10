@@ -240,6 +240,10 @@ class LLMProviderError(json.JSONDecodeError):
     """A provider/API failure, raised as a JSONDecodeError so existing retry and fallback handling still applies."""
 
 
+class NoVerifiedFactsError(RuntimeError):
+    """No extracted fact passed source verification, so there is nothing grounded to summarize."""
+
+
 def generate_json(prompt: str, schema: Optional[dict] = None, purpose: str = "other"):
     require_llm_configuration()
     check_analysis_cancelled()
@@ -287,6 +291,14 @@ def generate_json(prompt: str, schema: Optional[dict] = None, purpose: str = "ot
 
 def _json_failure_reason(error: json.JSONDecodeError) -> str:
     return "provider_error" if isinstance(error, LLMProviderError) else "invalid_json"
+
+
+def _analysis_failure_kind(error: Exception) -> str:
+    if isinstance(error, json.JSONDecodeError):
+        return _json_failure_reason(error)
+    if isinstance(error, NoVerifiedFactsError):
+        return "no_verified_facts"
+    return "analysis_error"
 
 def summarize_chunk(chunk: str):
     prompt = f"""
@@ -1310,7 +1322,7 @@ def summarize_research_paper(
         verified_facts = extract_verified_facts(evidence_packet, sources, diagnostics=diagnostics)
         diagnostics["stage_seconds"]["fact_extraction_and_verification"] = round(time.perf_counter() - started_at, 4)
         if not verified_facts:
-            raise RuntimeError("No source-grounded facts passed verification.")
+            raise NoVerifiedFactsError("No source-grounded facts passed verification.")
         prompt = build_research_summary_prompt(verified_facts, normalized_mode)
         used_deterministic_fallback = False
         generation_started = time.perf_counter()
@@ -1363,6 +1375,7 @@ def summarize_research_paper(
                 if isinstance(error, json.JSONDecodeError)
                 else str(error)
             ),
+            "error_kind": _analysis_failure_kind(error),
         }
 
 

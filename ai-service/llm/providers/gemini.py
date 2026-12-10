@@ -1,5 +1,6 @@
 from typing import Any
 
+import httpx
 from google import genai
 from google.genai import errors, types
 
@@ -36,6 +37,9 @@ class GeminiProvider:
             response = self.client.models.generate_content(model=model, contents=prompt)
         except (errors.ClientError, errors.ServerError) as error:
             raise RuntimeError(str(error)) from error
+        except httpx.TransportError as error:
+            # Timeouts and connection failures carry no HTTP response, so they are not APIErrors.
+            raise RuntimeError(f"Gemini request failed: {error}") from error
         metadata = getattr(response, "usage_metadata", None)
         if metadata is not None:
             set_last_usage({

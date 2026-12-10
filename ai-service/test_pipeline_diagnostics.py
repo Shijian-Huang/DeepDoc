@@ -265,6 +265,49 @@ class PipelineDiagnosticsTests(unittest.TestCase):
         totals = caught.exception.llm_usage["totals"]
         self.assertEqual((totals["call_count"], totals["prompt_tokens"]), (1, 1500))
 
+    def test_failed_summary_reports_its_kind(self):
+        with (
+            patch.object(pipeline, "parse_document_pages", return_value=[{"text": "paper text"}]),
+            patch.object(pipeline, "extract_document_title", return_value="Title"),
+            patch.object(pipeline, "build_summary_input_from_pages", return_value=("text " * 50, ["method"], [{}])),
+            patch.object(pipeline, "summarize_research_paper", return_value={"error": "HTTP 503", "error_kind": "provider_error"}),
+        ):
+            with self.assertRaises(pipeline.AnalysisFailed) as caught:
+                pipeline.run_pipeline("paper.pdf")
+        self.assertIsInstance(caught.exception, RuntimeError)
+        self.assertEqual(caught.exception.kind, "provider_error")
+
+    def test_unreadable_pdf_is_a_client_error_without_server_path(self):
+        import tempfile
+        from parser.document_parser import parse_document_pages
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broken.pdf"
+            path.write_bytes(b"not a pdf")
+            with self.assertRaises(ValueError) as caught:
+                parse_document_pages(str(path))
+        self.assertNotIn(directory, str(caught.exception))
+
+    def test_analysis_failures_map_to_http_status(self):
+        import main
+        from fastapi import HTTPException
+
+        cases = [
+            (pipeline.AnalysisFailed("HTTP 503", "provider_error"), 502),
+            (pipeline.AnalysisFailed("bad output", "invalid_json"), 502),
+            (pipeline.AnalysisFailed("No source-grounded facts passed verification.", "no_verified_facts"), 422),
+            (ValueError("The file is not a readable PDF."), 400),
+        ]
+        for error, status in cases:
+            with (
+                self.subTest(error=error),
+                patch.object(main, "is_llm_configured", return_value=True),
+                patch.object(main, "run_pipeline", side_effect=error),
+            ):
+                with self.assertRaises(HTTPException) as caught:
+                    main.analyze_document_file("paper.pdf", "paper.pdf", persist=False)
+                self.assertEqual(caught.exception.status_code, status)
+
 
 class CompactRetryReasonTests(unittest.TestCase):
     TEXT = "The study evaluates a retrieval method on three datasets and reports accuracy gains."
@@ -315,6 +358,22 @@ class CompactRetryReasonTests(unittest.TestCase):
         self.assertIsInstance(caught.exception, summarizer.LLMProviderError)
         self.assertEqual(caught.exception.doc, "HTTP 503")
 
+    def test_failed_fact_extraction_reports_provider_error_kind(self):
+        sources = [{"source_id": "p1", "excerpt": self.TEXT, "pages": [1], "section": "method"}]
+        with (
+            patch.object(summarizer, "require_llm_configuration"),
+            patch.object(summarizer, "wait_for_rate_limit"),
+            patch.object(summarizer, "active_llm_provider", return_value="gemini"),
+            patch.object(summarizer, "_gemini_provider") as provider,
+        ):
+            provider.return_value.generate_text.side_effect = RuntimeError("HTTP 503")
+            result = summarizer.summarize_research_paper(self.TEXT, evidence_sources=sources)
+        self.assertEqual(result["error_kind"], "provider_error")
+
+    def test_no_verified_facts_has_its_own_kind(self):
+        self.assertEqual(summarizer._analysis_failure_kind(summarizer.NoVerifiedFactsError("none")), "no_verified_facts")
+        self.assertEqual(summarizer._analysis_failure_kind(RuntimeError("other")), "analysis_error")
+
 
 class ProviderFailureTests(unittest.TestCase):
     def ollama(self):
@@ -325,6 +384,15 @@ class ProviderFailureTests(unittest.TestCase):
         provider.client = Mock()
         provider.client.models.generate_content.side_effect = errors.ClientError(429, {"error": {"message": "rate limited"}})
         with self.assertRaisesRegex(RuntimeError, "rate limited"):
+            provider.generate_text("prompt", "test")
+
+    def test_gemini_timeout_is_reported_as_provider_failure(self):
+        import httpx
+
+        provider = GeminiProvider(None)
+        provider.client = Mock()
+        provider.client.models.generate_content.side_effect = httpx.ReadTimeout("The read operation timed out")
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
             provider.generate_text("prompt", "test")
 
     def test_invalid_gemini_json_retains_raw_response(self):
