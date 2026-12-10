@@ -133,6 +133,13 @@ class PipelineDiagnosticsTests(unittest.TestCase):
         self.assertEqual(citation["quote_pages"], [[6], [10]])
         self.assertEqual(citation["pages"], [6, 10])
 
+    def test_bracketed_reference_start_does_not_duplicate_last_section(self):
+        from utils.section_extractor import split_pages_into_sections
+
+        pages = [{"page": 1, "text": "Abstract\nWe study X.\nMethod\nOur model uses attention.\n[1] A. Author. A title. 2020."}]
+        sections = split_pages_into_sections(pages)
+        self.assertEqual(sections["method"]["text"], "Our model uses attention.")
+
     def test_retry_and_fallback_are_recorded(self):
         text = "The study evaluates a retrieval method on three datasets."
         sources = [{"source_id": "p1", "excerpt": text, "pages": [1], "section": "method"}]
