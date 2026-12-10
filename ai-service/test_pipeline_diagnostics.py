@@ -436,3 +436,19 @@ class ProviderFailureTests(unittest.TestCase):
         response.close.assert_called_once()
         summarizer.check_analysis_cancelled()
         self.assertIsNone(token._response)
+
+    def test_cancel_during_final_llm_call_is_not_saved(self):
+        import main
+        token = AnalysisCancellationToken()
+        def pipeline_cancelled_mid_call(*_args, **_kwargs):
+            token.cancel()  # arrives while an uninterruptible Gemini call is running
+            return {"pipeline_diagnostics": {}}
+        with (
+            patch.object(main, "is_llm_configured", return_value=True),
+            patch.object(main, "run_pipeline", side_effect=pipeline_cancelled_mid_call),
+            patch.object(main, "save_analysis") as save_analysis,
+            use_analysis_cancellation(token),
+        ):
+            with self.assertRaises(AnalysisCancelled):
+                main.analyze_document_file("paper.pdf", "paper.pdf")
+        save_analysis.assert_not_called()
