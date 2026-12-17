@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from analysis_queue import AnalysisQueueFull, gate_for_provider
 from llm.summarizer import (
     AnalysisCancelled,
     AnalysisCancellationToken,
@@ -158,10 +159,29 @@ def _run_with_cancellation(token: AnalysisCancellationToken, function, *args, **
         return function(*args, **kwargs)
 
 
+def _analysis_gate(llm_provider: str | None):
+    return gate_for_provider(str(llm_provider or active_llm_provider()).strip().lower())
+
+
+def _server_busy(error: AnalysisQueueFull) -> HTTPException:
+    return HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "60"})
+
+
+def _reject_if_queue_full(llm_provider: str | None) -> None:
+    """Fail fast before doing slow work (download, upload) for a request that can't queue."""
+    gate = _analysis_gate(llm_provider)
+    if gate.is_full():
+        raise _server_busy(AnalysisQueueFull(gate.waiting))
+
+
 async def _run_cancellable_analysis(request_id: str, function, *args, **kwargs):
     token = _register_analysis_request(request_id)
     try:
-        return await asyncio.to_thread(_run_with_cancellation, token, function, *args, **kwargs)
+        # Registered before queueing, so the cancel endpoint also works while waiting.
+        async with _analysis_gate(kwargs.get("llm_provider")).slot(token):
+            return await asyncio.to_thread(_run_with_cancellation, token, function, *args, **kwargs)
+    except AnalysisQueueFull as error:
+        raise _server_busy(error) from error
     finally:
         _release_analysis_request(request_id, token)
 
@@ -1006,6 +1026,7 @@ async def analyze_pdf(
     filename = Path(file.filename or "uploaded.pdf").name
     if Path(filename).suffix.lower() not in SUPPORTED_DOC_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Unsupported file format. Upload a PDF, DOCX, MD, or TXT file.")
+    _reject_if_queue_full(llm_provider)
 
     stored_filename = _safe_document_storage_name(filename)
     file_path = UPLOAD_DIR / stored_filename
@@ -1125,6 +1146,9 @@ async def _analyze_project_files(
     if len(pdf_files) > 10:
         raise HTTPException(status_code=400, detail="Upload up to 10 files.")
 
+    # Only the request as a whole can be turned away; once accepted, each paper waits its turn.
+    _reject_if_queue_full(llm_provider)
+
     if project_id:
         project = get_project(project_id, user_id=user_id)
         if not project or project.get("legacy"):
@@ -1144,18 +1168,20 @@ async def _analyze_project_files(
         try:
             if cancellation_token is None:
                 raise RuntimeError("Analysis cancellation token is unavailable.")
-            result = await asyncio.to_thread(
-                _run_with_cancellation,
-                cancellation_token,
-                analyze_document_file,
-                file_path,
-                filename,
-                summary_mode=summary_mode,
-                user_id=user_id,
-                project_id=project_id,
-                llm_provider=llm_provider,
-                llm_model=llm_model,
-            )
+            # Each paper takes its own slot, so a 10-paper project doesn't block everyone else.
+            async with _analysis_gate(llm_provider).slot(cancellation_token, enforce_queue_limit=False):
+                result = await asyncio.to_thread(
+                    _run_with_cancellation,
+                    cancellation_token,
+                    analyze_document_file,
+                    file_path,
+                    filename,
+                    summary_mode=summary_mode,
+                    user_id=user_id,
+                    project_id=project_id,
+                    llm_provider=llm_provider,
+                    llm_model=llm_model,
+                )
             papers.append({
                 "analysis_id": result.get("analysis_id"),
                 "project_id": project_id,
@@ -1257,6 +1283,8 @@ async def analyze_arxiv_paper(
     url_arxiv_id = arxiv_id_from_pdf_url(request.pdf_url)
     if not _arxiv_ids_match(url_arxiv_id or "", request.arxiv_id):
         raise HTTPException(status_code=400, detail="The arXiv ID does not match the PDF URL.")
+
+    _reject_if_queue_full(request.llm_provider)
 
     project_id = None
     if should_persist and user_id:
