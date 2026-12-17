@@ -979,6 +979,20 @@ async def health_check():
         "r2_storage_enabled": is_r2_storage_enabled(),
         "upload_dir": str(UPLOAD_DIR),
         "static_dir": str(STATIC_DIR),
+        "analysis_queue": _analysis_queue_health(),
+    }
+
+
+def _analysis_queue_health() -> dict:
+    gate = gate_for_provider("ollama")
+    return {
+        "ollama_max_concurrent": gate.limit,
+        "ollama_max_queue": gate.max_queue if gate.limit is not None else None,
+        "ollama_running": gate.running,
+        "ollama_waiting": gate.waiting,
+        # Analyses run in asyncio's default thread pool, so it also caps how many run at once.
+        # Same formula as ThreadPoolExecutor; process_cpu_count (3.13+) respects a Slurm CPU limit.
+        "worker_threads": min(32, ((getattr(os, "process_cpu_count", None) or os.cpu_count)() or 1) + 4),
     }
 
 

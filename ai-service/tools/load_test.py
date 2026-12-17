@@ -10,6 +10,15 @@ server finishes, and the token throughput, and saves everything to ``data/load_t
 
 Ollama processes requests in parallel only up to its OLLAMA_NUM_PARALLEL setting; beyond that,
 requests queue. Set it on the server (e.g. OLLAMA_NUM_PARALLEL=4) before ``ollama serve``.
+
+By default each analysis calls ``run_pipeline`` in this process, which measures the model server
+alone. With ``--url`` the analyses go through a running DeepDoc app instead:
+
+    venv/bin/python tools/load_test.py --url http://127.0.0.1:8000 --provider ollama --model qwen3:8b --levels 16 --tag queue-on
+
+That path includes the app's analysis queue, so ``queue_seconds`` (time before the analysis
+started) is reported separately from the analysis itself. The app's queue settings are read
+from its /health route and saved with the result.
 """
 
 from __future__ import annotations
@@ -22,7 +31,9 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,11 +66,73 @@ def analyze_once(pdf_path: Path, provider: str, model: str, summary_mode: str) -
         record["error"] = f"{type(error).__name__}: {error}"
         usage = getattr(error, "llm_usage", None) or {}
     record["seconds"] = round(time.perf_counter() - started, 2)
+    _add_usage(record, usage)
+    return record
+
+
+def _add_usage(record: dict[str, Any], usage: dict[str, Any]) -> None:
     record["llm_usage"] = usage.get("totals")
     record["llm_calls"] = [
         {key: call.get(key) for key in ("purpose", "seconds", "prompt_tokens", "output_tokens")}
         for call in usage.get("calls", [])
     ]
+
+
+# Generous: a request may wait in the app's queue before its analysis starts.
+HTTP_TIMEOUT_SECONDS = 1800
+
+
+def _multipart_body(fields: dict[str, str], file_name: str, file_bytes: bytes) -> tuple[bytes, str]:
+    boundary = uuid.uuid4().hex
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        for name, value in fields.items()
+    ]
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{file_name}"\r\n'
+        "Content-Type: application/pdf\r\n\r\n".encode() + file_bytes + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def analyze_over_http(base_url: str, pdf_path: Path, provider: str, model: str, summary_mode: str) -> dict[str, Any]:
+    """Send one analysis to a running DeepDoc app and split its time into queueing and analysis."""
+    body, content_type = _multipart_body(
+        {"summary_mode": summary_mode, "llm_provider": provider, "llm_model": model},
+        pdf_path.name,
+        pdf_path.read_bytes(),
+    )
+    request = urllib.request.Request(
+        f"{base_url.rstrip('/')}/analyze-document",
+        data=body,
+        method="POST",
+        headers={"Content-Type": content_type, "X-Analysis-Request-ID": f"load-test-{uuid.uuid4().hex}"},
+    )
+    started = time.perf_counter()
+    record: dict[str, Any] = {}
+    result: dict[str, Any] = {}
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            record["http_status"] = response.status
+            result = json.loads(response.read().decode("utf-8"))
+        record["status"] = "ok"
+    except urllib.error.HTTPError as error:
+        record["http_status"] = error.code
+        # 503 is the app turning the request away because its queue is full.
+        record["status"] = "rejected" if error.code == 503 else "error"
+        record["error"] = error.read().decode("utf-8", "replace")[:500]
+    except (OSError, ValueError) as error:  # connection problems, timeouts, a non-JSON body
+        record["status"] = "error"
+        record["error"] = f"{type(error).__name__}: {error}"
+    record["seconds"] = round(time.perf_counter() - started, 2)
+    # processing_seconds starts once the app lets the analysis run; the rest was spent waiting
+    # (plus the upload and response, which are small next to an analysis).
+    analysis_seconds = result.get("processing_seconds")
+    if isinstance(analysis_seconds, (int, float)):
+        record["analysis_seconds"] = analysis_seconds
+        record["queue_seconds"] = round(max(record["seconds"] - analysis_seconds, 0.0), 2)
+    _add_usage(record, (result.get("pipeline_diagnostics") or {}).get("llm_usage") or {})
     return record
 
 
@@ -85,12 +158,18 @@ def summarize_level(concurrency: int, waves: list[dict[str, Any]]) -> dict[str, 
     wall = sum(wave["seconds"] for wave in waves)
     output_tokens = _token_total(ok, "output_tokens")
     prompt_tokens = _token_total(ok, "prompt_tokens")
+    # Only measured over HTTP, where the app reports when the analysis itself started.
+    queued = [request["queue_seconds"] for request in ok if "queue_seconds" in request]
+    rejected = sum(request["status"] == "rejected" for request in requests)
     return {
         "concurrency": concurrency,
         "requests": len(requests),
-        "failed": len(requests) - len(ok),
+        "failed": len(requests) - len(ok) - rejected,
+        "rejected": rejected,
         "wait_seconds_mean": round(statistics.mean(latencies), 1) if latencies else None,
         "wait_seconds_max": max(latencies) if latencies else None,
+        "queue_seconds_mean": round(statistics.mean(queued), 1) if queued else None,
+        "queue_seconds_max": max(queued) if queued else None,
         "papers_per_minute": round(len(ok) / wall * 60, 2) if wall and ok else None,
         "output_tokens_per_second": round(output_tokens / wall, 1) if wall and output_tokens is not None else None,
         "prompt_tokens_per_paper": round(prompt_tokens / len(ok)) if ok and prompt_tokens is not None else None,
@@ -157,12 +236,24 @@ def environment(provider: str, model: str, summary_mode: str, pdf_path: Path) ->
     return info
 
 
+def server_info(base_url: str) -> dict[str, Any] | None:
+    """The app's own view of its model and queue settings, which this machine cannot see."""
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/health", timeout=10) as response:
+            health = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return {key: health.get(key) for key in ("app_version", "llm_provider", "llm_model", "analysis_queue")}
+
+
 def report(result: dict[str, Any]) -> str:
-    header = "| Concurrent users | Requests | Failed | Avg wait (s) | Max wait (s) | Papers/min | Output tok/s | Prompt tok/paper | Output tok/paper |"
-    lines = [header, "|" + "---|" * 9]
+    header = ("| Concurrent users | Requests | Failed | Rejected | Avg wait (s) | Max wait (s) | Avg queued (s) | Max queued (s) "
+              "| Papers/min | Output tok/s | Prompt tok/paper | Output tok/paper |")
+    lines = [header, "|" + "---|" * 12]
     for level in result["levels"]:
         s = level["summary"]
-        cells = [s["concurrency"], s["requests"], s["failed"], s["wait_seconds_mean"], s["wait_seconds_max"],
+        cells = [s["concurrency"], s["requests"], s["failed"], s.get("rejected"), s["wait_seconds_mean"], s["wait_seconds_max"],
+                 s.get("queue_seconds_mean"), s.get("queue_seconds_max"),
                  s["papers_per_minute"], s["output_tokens_per_second"], s["prompt_tokens_per_paper"], s["output_tokens_per_paper"]]
         lines.append("| " + " | ".join("-" if cell is None else str(cell) for cell in cells) + " |")
     return "\n".join(lines)
@@ -179,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary-mode", default="standard", choices=["paragraph", "standard", "one_page"])
     parser.add_argument("--tag", required=True, help="Name for the saved result, e.g. wave-a100.")
     parser.add_argument("--no-warmup", action="store_true")
+    parser.add_argument("--url", help="Send analyses to this running DeepDoc app, e.g. http://127.0.0.1:8000.")
     args = parser.parse_args(argv)
 
     if any(level < 1 for level in args.levels) or args.waves < 1:
@@ -198,15 +290,24 @@ def main(argv: list[str] | None = None) -> int:
     if not pdf_path.exists():
         parser.error(f"{pdf_path} is missing. Run: tools/benchmark.py fetch --set {args.set}")
 
+    if args.url:
+        server = server_info(args.url)
+        if server is None:
+            parser.error(f"No DeepDoc app answered at {args.url}/health")
+        run_one = lambda: analyze_over_http(args.url, pdf_path, args.provider, args.model, args.summary_mode)  # noqa: E731
+    else:
+        run_one = lambda: analyze_once(pdf_path, args.provider, args.model, args.summary_mode)  # noqa: E731
+
     started_at = datetime.now(timezone.utc).isoformat()
-    result = run_load_test(
-        args.levels,
-        args.waves,
-        lambda: analyze_once(pdf_path, args.provider, args.model, args.summary_mode),
-        warmup=not args.no_warmup,
-    )
+    result = run_load_test(args.levels, args.waves, run_one, warmup=not args.no_warmup)
+    info = environment(args.provider, args.model, args.summary_mode, pdf_path)
+    if args.url:
+        # Settings read on this machine describe the client, not the app that ran the analyses.
+        info.update({"mode": "http", "app_url": args.url, "app": server})
+    else:
+        info["mode"] = "in_process"
     saved = {"tag": args.tag, "started_at": started_at, "finished_at": datetime.now(timezone.utc).isoformat(),
-             "environment": environment(args.provider, args.model, args.summary_mode, pdf_path), **result}
+             "environment": info, **result}
     LOAD_TEST_DIR.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print()

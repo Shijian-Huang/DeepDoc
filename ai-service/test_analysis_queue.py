@@ -162,6 +162,21 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(caught.exception.headers["Retry-After"], "60")
         self.assertNotIn("request-123", main.analysis_cancellations)
 
+    def test_health_reports_the_queue(self):
+        import main
+
+        gate = AnalysisGate(4, max_queue=20)
+        gate.running = 3
+        with patch.object(main, "gate_for_provider", return_value=gate):
+            queue = main._analysis_queue_health()
+        self.assertEqual(
+            {key: queue[key] for key in ("ollama_max_concurrent", "ollama_max_queue", "ollama_running", "ollama_waiting")},
+            {"ollama_max_concurrent": 4, "ollama_max_queue": 20, "ollama_running": 3, "ollama_waiting": 0},
+        )
+        self.assertGreaterEqual(queue["worker_threads"], 5)
+        with patch.object(main, "gate_for_provider", return_value=AnalysisGate(None, 20)):
+            self.assertIsNone(main._analysis_queue_health()["ollama_max_queue"])
+
 
 if __name__ == "__main__":
     unittest.main()
